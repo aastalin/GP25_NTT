@@ -29,7 +29,19 @@ Torus int2torus(uint64_t x, int log_scale){
 
 // Random generation
 
-#ifndef PORTABLE_BUILD
+#if defined(FIXED_SEED)
+// make SEED=n: deterministic seeds (splitmix64 of n and a counter) for
+// reproducible test runs only. NOT a secure random source.
+void generate_rnd_seed(uint64_t * p){
+  static uint64_t counter = 0;
+  for (int i = 0; i < 4; i++){
+    uint64_t z = (uint64_t) (FIXED_SEED) + 0x9e3779b97f4a7c15ULL * (++counter);
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    p[i] = z ^ (z >> 31);
+  }
+}
+#elif !defined(PORTABLE_BUILD)
 // TODO: add code src.
 void generate_rnd_seed(uint64_t * p){
   if(0 == _rdrand64_step ((unsigned long long *) p) ||

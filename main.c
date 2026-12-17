@@ -221,7 +221,8 @@ void test_sab(){
 
   TRLWE rlwe_in = trlwe_new_sample(poly_in, input_key);
   TRLWE rlwe_tv = trlwe_new_noiseless_trivial_sample(NULL, out_k, out_N);
-  uint64_t LUT[1ULL << msg_prec];
+  // 64-byte aligned: requests of 512 bytes or more (msg_prec >= 6) go to aes_prng, which stores with aligned AVX-512 writes
+  uint64_t LUT[1ULL << msg_prec] __attribute__ ((aligned(64)));
   generate_random_bytes(sizeof(uint64_t)*(1ULL << msg_prec), (uint8_t *) LUT);
   for (size_t i = 0; i < (1ULL << msg_prec); i++) LUT[i] &= mod_mask;
   sab_LUT_packing(rlwe_tv, LUT, sab);
@@ -247,6 +248,9 @@ void test_sab(){
   }
   if(pass) printf("Pass");
   printf("\n");
+#if defined(SAB_TIMING) && defined(BACKEND_NTT)
+  sab_timing_report(sab, rlwe_in, rlwe_tv);
+#endif
   // printf("out: "); trlwe_print(rlwe_in, input_key, msg_prec);
 }
 
@@ -336,7 +340,8 @@ void test_sab_tern(){
 
   TRLWE rlwe_in = trlwe_new_sample(poly_in, input_key);
   TRLWE rlwe_tv = trlwe_new_noiseless_trivial_sample(NULL, out_k, out_N);
-  uint64_t LUT[1ULL << msg_prec];
+  // 64-byte aligned: requests of 512 bytes or more (msg_prec >= 6) go to aes_prng, which stores with aligned AVX-512 writes
+  uint64_t LUT[1ULL << msg_prec] __attribute__ ((aligned(64)));
   generate_random_bytes(sizeof(uint64_t)*(1ULL << msg_prec), (uint8_t *) LUT);
   for (size_t i = 0; i < (1ULL << msg_prec); i++) LUT[i] &= mod_mask;
   sab_LUT_packing(rlwe_tv, LUT, sab);
@@ -362,6 +367,9 @@ void test_sab_tern(){
   }
   if(pass) printf("Pass");
   printf("\n");
+#if defined(SAB_TIMING) && defined(BACKEND_NTT)
+  sab_timing_report(sab, rlwe_in, rlwe_tv);
+#endif
   // printf("out: "); trlwe_print(rlwe_in, input_key, msg_prec);
 }
 

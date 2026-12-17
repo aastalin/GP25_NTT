@@ -204,6 +204,9 @@ SAB_Key new_sparse_amortized_bootstrapping(TRLWE_Key input_key, TRLWE_Key repack
   res->tmp->rlwe_poly2 = trlwe_alloc_new_sample_array(in_N, out_k, out_N);
   res->tmp->extracted_poly = tlwe_alloc_sample_array(in_N, out_N*out_k);
   res->tmp->rgsw = tmp;
+#ifdef BACKEND_NTT
+  res->ntt = ntt_sab_new(res, input_key, output_key);
+#endif
   return res;
 }
 
@@ -351,11 +354,17 @@ void setup_tv_xb(TRLWE * acc, uint64_t * b, TRLWE tv, SAB_Key sab){
 }
 
 void sab_rlwe_bootstrap_wo_extract(TRLWE * out, TRLWE in, TRLWE tv, SAB_Key sab){
+#ifdef BACKEND_NTT
+  ntt_sab_rlwe_bootstrap_wo_extract(out, in, tv, sab); return;
+#endif
   setup_tv_xb(out, in->b->coeffs, tv, sab);
   sab_blind_rotate(out, in, sab);
 }
 
 void sab_rlwe_to_lwe_bootstrap(TLWE * out, TRLWE in, TRLWE tv, SAB_Key sab){
+#ifdef BACKEND_NTT
+  ntt_sab_rlwe_to_lwe_bootstrap(out, in, tv, sab); return;
+#endif
   sab_rlwe_bootstrap_wo_extract(sab->tmp->rlwe_poly1, in, tv, sab);
   for (size_t i = 0; i < sab->in_N; i++){
     trlwe_extract_tlwe(out[i], sab->tmp->rlwe_poly1[i], 0);
@@ -363,6 +372,9 @@ void sab_rlwe_to_lwe_bootstrap(TLWE * out, TRLWE in, TRLWE tv, SAB_Key sab){
 }
 
 void sab_rlwe_bootstrap(TRLWE out, TRLWE in, TRLWE tv, SAB_Key sab){
+#ifdef BACKEND_NTT
+  ntt_sab_rlwe_bootstrap(out, in, tv, sab); return;
+#endif
   #ifdef MEASURE_NOISE
   TorusPolynomial __debug_poly = polynomial_new_torus_polynomial(in->b->N);
   trlwe_phase(__debug_poly, in, __gbl_rlwe_key_in);

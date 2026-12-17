@@ -18,6 +18,9 @@ typedef struct _SAB_Key{
   TRLWE_KS_Key packing_key;
   TRLWE_KS_Key hw_reducing_key;
   tmp_pool tmp;
+#ifdef BACKEND_NTT
+  struct _NTT_SAB * ntt;   // output ring in Z_Q (NTT-domain keys, contiguous accumulators), see src/sab_ntt.c
+#endif
 } * SAB_Key;
 
 uint64_t RS_sparse_binary_key(TRLWE_Key * output_key, int N, int k, int h, double sigma, uint64_t target_r_prec);
@@ -41,3 +44,13 @@ TRLWE * setup_single_tv(uint64_t * b, TRLWE tv, SAB_Key sab);
 void sab_rlwe_to_lwe_bootstrap(TLWE * out, TRLWE in, TRLWE tv, SAB_Key sab);
 void sab_rlwe_bootstrap(TRLWE out, TRLWE in, TRLWE tv, SAB_Key sab);
 void sab_LUT_packing(TRLWE out, uint64_t * in, SAB_Key sab);
+#ifdef BACKEND_NTT
+// Integer-NTT backend (make BACKEND=NTT): output-ring operations over Z_Q, Q = 2^62 - 2^16 + 1
+struct _NTT_SAB * ntt_sab_new(SAB_Key sab, TRLWE_Key input_key, TRGSW_Key output_key);
+void ntt_sab_rlwe_bootstrap_wo_extract(TRLWE * out, TRLWE in, TRLWE tv, SAB_Key sab);
+void ntt_sab_rlwe_to_lwe_bootstrap(TLWE * out, TRLWE in, TRLWE tv, SAB_Key sab);
+void ntt_sab_rlwe_bootstrap(TRLWE out, TRLWE in, TRLWE tv, SAB_Key sab);
+#endif
+#ifdef SAB_TIMING
+void sab_timing_report(SAB_Key sab, TRLWE in, TRLWE tv);
+#endif
