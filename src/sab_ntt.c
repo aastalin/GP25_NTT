@@ -25,8 +25,10 @@
  * stream and are re-encryptions under the same output secret key.
  *
  * Optional instrumentation (all off unless requested on the make line):
- *   MEASURE_NOISE  (NOISE=1)   the noise report of the FFT path, same lines
- *   NTT_HASH       (HASH=1)    SHAKE256 of the accumulator array at every checkpoint
+ *   MEASURE_NOISE  (NOISE=1)   the noise report of the FFT path: the same lines, plus one
+ *                              for the extracted LWE in Z_Q before the switch to 2^64
+ *   NTT_HASH       (HASH=1)    SHAKE256 of the accumulator array after setup_tv_xb, every
+ *                              CMUX layer and every sub_a, then of the LWE and output arrays
  *   NTT_DUMP_DIR   (DUMP=dir)  NTT_HASH plus binary dumps of the first bootstrap
  *   SAB_TIMING     (TIMING=1)  CMUX micro-benchmark FFT vs NTT and stage times
  */
@@ -57,6 +59,10 @@ extern TRLWE_Key __gbl_rlwe_key_packing;
 
 #define NTT_KEYGEN_DOMAIN "GP25-NTT Z_Q key generation"
 
+#ifdef ARBITRARY
+#error "BACKEND=NTT supports binary and ternary input keys (KEY=BINARY or KEY=TERNARY), not KEY=ARBITRARY"
+#endif
+
 struct _NTT_SAB {
   zq_sab_keys keys;        /* NTT-domain keys, contiguous (zq_sab.h) */
   zq_sab st;               /* accumulators [in_N][2][N] + ping-pong block */
@@ -72,9 +78,13 @@ struct _NTT_SAB {
   zq_t * ph;               /* [N]    phase scratch */
   uint64_t * ph64;         /* [N]    phase scratch, 2^64 */
   uint64_t calls;          /* bootstrap calls so far (any entry point) */
-  uint64_t n_boot;         /* full bootstraps counted in the timers below */
+  uint64_t n_boot;         /* full bootstraps (packing and HW KS timers) */
+  uint64_t n_extract;      /* calls of ntt_extract_to_torus (extraction and switch timers) */
   double t_keygen, t_in, t_modswitch, t_packing, t_hwks;   /* seconds */
   char seed_desc[160];
+  char seed_value[24];     /* manifest: the SEED value, or "random" */
+  uint64_t * gaps;         /* [h+1] gaps of the input key (NTT_BACKEND.md section 5) */
+  uint8_t * signs;         /* [h]   1 if the coefficient is -1 (ternary keys) */
   uint8_t chain[32];       /* running hash of the checkpoints of the current call */
   FILE * hash_fp;
 };
@@ -167,42 +177,62 @@ static void ntt_write_manifest(struct _NTT_SAB * z){
   if (!f){ perror(path); exit(EXIT_FAILURE); }
   const zq_sab_keys * k = &z->keys;
   fprintf(f, "# GP25 NTT backend: reference data of the first bootstrap call (see NTT_BACKEND.md)\n");
+  fprintf(f, "# one 'name = value' per line; lines starting with '#' are comments\n");
   fprintf(f, "backend = %s\n", zq_backend_name());
   fprintf(f, "Q = %lu\n", (unsigned long) zq_q_u64());
   fprintf(f, "N = %u\nin_N = %u\nh = %u\nr_prec = %u\nb_prec = %u\nternary = %d\n",
           z->N, z->in_N, z->h, z->r_prec, z->b_prec, (int) k->ternary);
   fprintf(f, "gadget_ell = %u\ngadget_Bg_bit = %u\n", k->gad.ell, k->gad.bg_bit);
-  for (uint32_t i = 0; i < k->gad.ell; i++) fprintf(f, "gadget_g%u = %lu\n", i, (unsigned long) k->gad.g[i]);
-  fprintf(f, "ks_ell = %u\nks_Bg_bit = %u\n", k->gad_ks.ell, k->gad_ks.bg_bit);
-  for (uint32_t i = 0; i < k->gad_ks.ell; i++) fprintf(f, "ks_g%u = %lu\n", i, (unsigned long) k->gad_ks.g[i]);
+  for (uint32_t i = 0; i < k->gad.ell; i++) fprintf(f, "gadget_g%u = %lu\n", i, (unsigned long) zq_to_u64(k->gad.g[i]));
+  fprintf(f, "# gadget of the key switch inside NCMUX (automorphism X -> X^(2N-1), GP25 aut_minus1);\n"
+             "# not the HW-reducing key switch, which stays on 2^64\n");
+  fprintf(f, "aut_ks_ell = %u\naut_ks_Bg_bit = %u\n", k->gad_ks.ell, k->gad_ks.bg_bit);
+  for (uint32_t i = 0; i < k->gad_ks.ell; i++) fprintf(f, "aut_ks_g%u = %lu\n", i, (unsigned long) zq_to_u64(k->gad_ks.g[i]));
   fprintf(f, "automorphism_gen = %u\n", 2 * z->N - 1);
-  fprintf(f, "ntt_psi = %lu\n", (unsigned long) zq_ntt_psi(z->N));
-  fprintf(f, "ntt_definition = NTT(a)[k] = a(psi^(2*brv(k)+1)) mod Q, k = 0..N-1, brv = bit reversal on log2(N) bits\n");
-  fprintf(f, "sigma = %a (%.17g), noise = llround(z * sigma * double(Q)), z standard normal (Box-Muller)\n", z->sigma, z->sigma);
-  fprintf(f, "gaps = c_0 > c_1 > ... > c_(h-1) the non-zero coefficients of sk_in; gap_0 = in_N - c_0, gap_t = c_(t-1) - c_t, gap_h = c_(h-1)\n");
-  fprintf(f, "key_order = key_aut rows; then for t = 0 .. h-1: key_brk[t][0 .. r_prec-1] (then key_sign[t] if ternary); then key_brk[h][0 .. r_prec-1]\n");
-  fprintf(f, "seed = %s\n", z->seed_desc);
-  fprintf(f, "word = uint64 little endian; Z_Q values canonical in [0, Q)\n");
-  fprintf(f, "hash = SHAKE256 with 32-byte output over the raw little-endian words of the whole array\n");
-  fprintf(f, "files:\n");
-  fprintf(f, "  sk_in.bin        int64  [in_N]                   input secret key (2^64 side), coefficients\n");
-  fprintf(f, "  sk_out_zq.bin    uint64 [N]                      output secret key in Z_Q, coefficients\n");
-  fprintf(f, "  key_brk.bin      uint64 [h+1][r_prec][2*ell][2][N]  NTT domain, key_brk[t][b] = RGSW(bit b of gap_t)\n");
+  fprintf(f, "ntt_psi = %lu\n", (unsigned long) zq_to_u64(zq_ntt_psi(z->N)));
+  fprintf(f, "# NTT(a)[k] = a(psi^(2*brv(k)+1)) mod Q, k = 0..N-1, brv = bit reversal on log2(N) bits\n");
+  fprintf(f, "sigma = %a\n", z->sigma);
+  fprintf(f, "# key noise = llround(z * sigma * double(Q)) mod Q, z = sqrt(-2 ln u1) cos(2 pi u2) (section 5)\n");
+  fprintf(f, "seed = %s\n", z->seed_value);
+  fprintf(f, "# Z_Q key stream: SHAKE256(\"%s\" || le64(seed)), %zu bytes, no NUL\n",
+          NTT_KEYGEN_DOMAIN, sizeof(NTT_KEYGEN_DOMAIN) - 1 + 8);
+  fprintf(f, "gaps =");
+  for (uint32_t t = 0; t <= z->h; t++) fprintf(f, " %lu", (unsigned long) z->gaps[t]);
+  fprintf(f, "\n# c_0 > ... > c_(h-1) non-zero coefficients of sk_in: gap_0 = in_N - c_0, gap_t = c_(t-1) - c_t, gap_h = c_(h-1)\n");
+  if (k->ternary){
+    fprintf(f, "signs =");
+    for (uint32_t t = 0; t < z->h; t++) fprintf(f, " %u", (unsigned) z->signs[t]);
+    fprintf(f, "\n# signs[t] = 1 if sk_in[c_t] == -1\n");
+  }
+  fprintf(f, "# key order in the stream: key_aut rows; for t = 0 .. h-1: key_brk[t][0 .. r_prec-1], then key_sign[t]\n"
+             "# if ternary; then key_brk[h][0 .. r_prec-1]\n");
+  fprintf(f, "# files: raw little-endian 64-bit words; Z_Q values canonical in [0, Q)\n");
+  fprintf(f, "# hashes.txt: 'call=C kind=K t=T layer=L words=W shake256=HEX' per checkpoint (SHAKE256, 32 bytes,\n"
+             "# over the raw words of the array; t, layer = 0 where they do not apply), then per call\n"
+             "# 'call=C kind=chain shake256=HEX' with c_0 = 32 zero bytes, c_(k+1) = SHAKE256-256(c_k || d_k)\n"
+             "# over the 32-byte digests d_k of the call's checkpoints in file order (section 6)\n");
+  fprintf(f, "#   sk_in.bin        int64  [in_N]                   input secret key (2^64 side), coefficients\n");
+  fprintf(f, "#   sk_out_zq.bin    uint64 [N]                      output secret key in Z_Q, coefficients\n");
+  fprintf(f, "#   key_brk.bin      uint64 [h+1][r_prec][2*ell][2][N]  NTT domain, key_brk[t][b] = RGSW(bit b of gap_t)\n");
   if (k->ternary)
-    fprintf(f, "  key_sign.bin     uint64 [h][2*ell][2][N]         NTT domain, key_sign[t] = RGSW(sk_in[c_t] == -1)\n");
-  fprintf(f, "  key_aut.bin      uint64 [ks_ell][2][N]           NTT domain, RLWE_s(s(X^(2N-1)) * ks_g_j)\n");
-  fprintf(f, "  input_rlwe.bin   uint64 [2][in_N]                bootstrap input over 2^64 (a, then b)\n");
-  fprintf(f, "  tv_torus64.bin   uint64 [2][N]                   test vector over 2^64 (a, then b)\n");
-  fprintf(f, "  tv_zq.bin        uint64 [2][N]                   test vector in Z_Q = round(tv * Q / 2^64) mod Q\n");
-  fprintf(f, "  rot_b.bin        uint64 [in_N]                   round((b_i + 2^(63-b_prec)) * 2N / 2^64) mod 2N\n");
-  fprintf(f, "  rot_a.bin        uint64 [in_N]                   round(a_i * 2N / 2^64) mod 2N\n");
-  fprintf(f, "  acc_tv.bin       uint64 [in_N][2][N]             accumulators after setup_tv_xb\n");
-  fprintf(f, "  acc_t0_l0.bin    uint64 [in_N][2][N]             accumulators after CMUX layer 0 of monomial mul 0\n");
-  fprintf(f, "  acc_final.bin    uint64 [in_N][2][N]             accumulators after the blind rotation\n");
-  fprintf(f, "  lwe_zq.bin       uint64 [in_N][N+1]              SampleExtract(acc[i], 0) in Z_Q\n");
-  fprintf(f, "  lwe_t64.bin      uint64 [in_N][N+1]              lwe_zq switched to 2^64: round(x * 2^64 / Q)\n");
-  fprintf(f, "  out_rlwe.bin     uint64 [2][in_N]                bootstrap output over 2^64 (after packing + HW KS)\n");
-  fprintf(f, "  hashes.txt       text                            one line per checkpoint, every call\n");
+    fprintf(f, "#   key_sign.bin     uint64 [h][2*ell][2][N]         NTT domain, key_sign[t] = RGSW(signs[t])\n");
+  fprintf(f, "#   key_aut.bin      uint64 [aut_ks_ell][2][N]       NTT domain, row j = RLWE_s(s(X^(2N-1)) * aut_ks_g_j)\n");
+  fprintf(f, "#   input_rlwe.bin   uint64 [2][in_N]                bootstrap input over 2^64 (a, then b)\n");
+  fprintf(f, "#   tv_torus64.bin   uint64 [2][N]                   test vector over 2^64 (a, then b)\n");
+  fprintf(f, "#   tv_zq.bin        uint64 [2][N]                   test vector in Z_Q, zq_from_torus64 of each word\n");
+  fprintf(f, "#   rot_b.bin        uint64 [in_N]                   ((b_i + 2^(63-b_prec) + 2^(63-L)) mod 2^64) >> (64-L), L = log2(2N)\n");
+  fprintf(f, "#   rot_a.bin        uint64 [in_N]                   ((a_i + 2^(63-L)) mod 2^64) >> (64-L)\n");
+  fprintf(f, "#   acc_tv.bin       uint64 [in_N][2][N]             accumulators after setup_tv_xb\n");
+  fprintf(f, "#   acc_t0_l0.bin    uint64 [in_N][2][N]             after CMUX layer 0 of monomial_mul(0)\n");
+  fprintf(f, "#   acc_t0_mono.bin  uint64 [in_N][2][N]             after monomial_mul(0) (all r_prec layers)\n");
+  fprintf(f, "#   acc_t0_suba.bin  uint64 [in_N][2][N]             after sub_a(0)\n");
+  fprintf(f, "#   acc_final.bin    uint64 [in_N][2][N]             after the blind rotation\n");
+  fprintf(f, "#   lwe_zq.bin       uint64 [in_N][N+1]              SampleExtract(acc[i], 0) in Z_Q\n");
+  fprintf(f, "#   lwe_t64.bin      uint64 [in_N][N+1]              lwe_zq switched to 2^64 by zq_to_torus64\n");
+  fprintf(f, "#   out_rlwe.bin     uint64 [2][in_N]                bootstrap output over 2^64 (after packing + HW KS)\n");
+  fprintf(f, "#   hashes.txt       text                            every call; call 0 follows from these files, call 1 up to\n"
+             "#                                                    lwe_t64 from out_rlwe.bin (its input); out_rlwe and chain lines\n"
+             "#                                                    need the 2^64 key switches (keys not dumped)\n");
   fclose(f);
 }
 #endif
@@ -233,9 +263,11 @@ static void ntt_checkpoint(void * user, int kind, uint32_t t, uint32_t layer, co
   else if (kind == ZQ_SAB_CP_SUBA) ntt_hash(z, "acc_sub_a", t, 0, acc, words);
 #endif
 #ifdef NTT_DUMP_DIR
-  if (z->calls == 0){
+  if (z->calls == 0 && t == 0){
     if (kind == ZQ_SAB_CP_TV) ntt_dump("acc_tv.bin", acc, sizeof(zq_t) * words);
-    else if (kind == ZQ_SAB_CP_LAYER && t == 0 && layer == 0) ntt_dump("acc_t0_l0.bin", acc, sizeof(zq_t) * words);
+    if (kind == ZQ_SAB_CP_LAYER && layer == 0) ntt_dump("acc_t0_l0.bin", acc, sizeof(zq_t) * words);
+    if (kind == ZQ_SAB_CP_MONO) ntt_dump("acc_t0_mono.bin", acc, sizeof(zq_t) * words);
+    if (kind == ZQ_SAB_CP_SUBA) ntt_dump("acc_t0_suba.bin", acc, sizeof(zq_t) * words);
   }
 #endif
 }
@@ -290,6 +322,7 @@ struct _NTT_SAB * ntt_sab_new(SAB_Key sab, TRLWE_Key input_key, TRGSW_Key output
     zq_rng_init(&rng, buf, sizeof(buf));
     snprintf(z->seed_desc, sizeof(z->seed_desc),
              "FIXED_SEED=%lu, Z_Q keys from SHAKE256(\"%s\" || le64(seed))", (unsigned long) seed, NTT_KEYGEN_DOMAIN);
+    snprintf(z->seed_value, sizeof(z->seed_value), "%lu", (unsigned long) seed);
   }
 #else
   {
@@ -297,6 +330,7 @@ struct _NTT_SAB * ntt_sab_new(SAB_Key sab, TRLWE_Key input_key, TRGSW_Key output
     generate_rnd_seed(seed);
     zq_rng_init(&rng, (const uint8_t *) seed, sizeof(seed));
     snprintf(z->seed_desc, sizeof(z->seed_desc), "random (generate_rnd_seed), Z_Q keys from SHAKE256(seed)");
+    snprintf(z->seed_value, sizeof(z->seed_value), "random");
   }
 #endif
 
@@ -309,6 +343,8 @@ struct _NTT_SAB * ntt_sab_new(SAB_Key sab, TRLWE_Key input_key, TRGSW_Key output
   /* 2. sparse representation of the input key, same walk as new_sparse_amortized_bootstrapping */
   const uint64_t r_max = 1ULL << z->r_prec;
   uint64_t previous = in_N, cnt_h = 0;
+  z->gaps = (uint64_t *) ntt_alloc(sizeof(uint64_t) * (z->h + 1));
+  z->signs = (uint8_t *) ntt_alloc(z->h + 1);
   for (uint64_t j = 0; j < in_N; j++){
     const int64_t coeff = (int64_t) input_key->s[0]->coeffs[in_N - j - 1];
     if (coeff == 0) continue;
@@ -316,6 +352,8 @@ struct _NTT_SAB * ntt_sab_new(SAB_Key sab, TRLWE_Key input_key, TRGSW_Key output
     const uint64_t r_diff = previous - current;
     if (r_diff >= r_max) ntt_fail("gap between non-zero key coefficients does not fit in r_prec bits");
     if (cnt_h >= z->h) ntt_fail("input key has more than h non-zero coefficients");
+    z->gaps[cnt_h] = r_diff;
+    z->signs[cnt_h] = (uint8_t) (coeff == -1);
     for (uint32_t b = 0; b < z->r_prec; b++)
       zq_rgsw_encrypt_monomial_ntt(zq_sab_brk(k, (uint32_t) cnt_h, b), (int64_t) ((r_diff >> b) & 1), 0,
                                    z->s_out_ntt, sigma, &rng, &z->ctx);
@@ -327,6 +365,7 @@ struct _NTT_SAB * ntt_sab_new(SAB_Key sab, TRLWE_Key input_key, TRGSW_Key output
   }
   if (cnt_h != z->h) ntt_fail("input key does not have exactly h non-zero coefficients");
   if (previous >= r_max) ntt_fail("last gap does not fit in r_prec bits");
+  z->gaps[z->h] = previous;
   for (uint32_t b = 0; b < z->r_prec; b++)
     zq_rgsw_encrypt_monomial_ntt(zq_sab_brk(k, z->h, b), (int64_t) ((previous >> b) & 1), 0,
                                  z->s_out_ntt, sigma, &rng, &z->ctx);
@@ -348,10 +387,10 @@ struct _NTT_SAB * ntt_sab_new(SAB_Key sab, TRLWE_Key input_key, TRGSW_Key output
                         + (k->ternary ? (double) z->h * zq_sab_rgsw_words(k) : 0.)
                         + (double) zq_sab_aut_words(k)) / (1 << 20);
   printf("Backend: NTT over Z_Q (%s), output ring N=%u, psi=%lu\n", zq_backend_name(), N,
-         (unsigned long) zq_ntt_psi(N));
+         (unsigned long) zq_to_u64(zq_ntt_psi(N)));
   printf("NTT keys: %u x %u RGSW%s + automorphism KS (ell=%u, Bg=2^%u, g0=%lu), %.1f MB, %.2f s\n",
          z->h + 1, z->r_prec, k->ternary ? " + sign RGSW" : "", k->gad.ell, k->gad.bg_bit,
-         (unsigned long) k->gad.g[0], key_mb, z->t_keygen);
+         (unsigned long) zq_to_u64(k->gad.g[0]), key_mb, z->t_keygen);
   printf("NTT accumulators: one block of %u x 2 x %u words (%.1f MB) + ping-pong block\n",
          in_N, N, 8.0 * in_N * 2 * N / (1 << 20));
 
@@ -430,6 +469,7 @@ static void ntt_extract_to_torus(struct _NTT_SAB * z, TLWE * out){
     out[i]->b = zq_to_torus64(l[N]);
   }
   z->t_modswitch += ntt_now() - t0;
+  z->n_extract++;
 #if defined(NTT_HASH) || defined(NTT_DUMP_DIR)
   {
     uint64_t * buf = (uint64_t *) ntt_alloc(sizeof(uint64_t) * (size_t) in_N * (N + 1));
@@ -588,9 +628,9 @@ void sab_timing_report(SAB_Key sab, TRLWE in, TRLWE tv){
     ntt_sab_rlwe_bootstrap(tmp_out, in, tv, sab);
     free_trlwe(tmp_out);
   }
-  const double nb = (double) z->n_boot, ncalls = (double) z->calls;
+  const double nb = (double) z->n_boot, ncalls = (double) z->calls, nx = (double) z->n_extract;
   const double n_setup = z->st.t_setup / ncalls, n_in = z->t_in / ncalls, n_mono = z->st.t_mono / ncalls,
-               n_suba = z->st.t_suba / ncalls, n_extract = z->st.t_extract / nb, n_ms = z->t_modswitch / nb,
+               n_suba = z->st.t_suba / ncalls, n_extract = z->st.t_extract / nx, n_ms = z->t_modswitch / nx,
                n_packing = z->t_packing / nb, n_hwks = z->t_hwks / nb;
   const double n_mux_measured = (double) (z->st.n_cmux + z->st.n_ncmux) / ncalls;
 
@@ -620,8 +660,11 @@ void sab_timing_report(SAB_Key sab, TRLWE in, TRLWE tv){
   printf("Per (N)CMUX inside the bootstrap         %10.1f  %10.1f  %8.2f\n",
          f_mono / n_mux * 1e6, n_mono / n_mux_measured * 1e6, (n_mono / n_mux_measured) / (f_mono / n_mux));
   printf("Stages of one bootstrap                  FFT (ms)    NTT (ms)   NTT/FFT   (FFT: 1 run, NTT: mean of %.0f)\n", nb);
-  printf("  input (tv -> Z_Q, rot_b, rot_a)      %10.1f  %10.1f\n", f_rot * 1e3, n_in * 1e3);
-  printf("  setup_tv_xb                          %10.1f  %10.1f  %8.2f\n", f_setup * 1e3, n_setup * 1e3, n_setup / f_setup);
+  /* the original setup_tv_xb computes rot_b itself; the NTT build does it in the input step */
+  printf("  rot_b, rot_a, setup_tv_xb            %10.1f  %10.1f  %8.2f\n", (f_rot + f_setup) * 1e3,
+         (n_in + n_setup) * 1e3, (n_in + n_setup) / (f_rot + f_setup));
+  printf("    of which NTT: tv -> Z_Q, rot_b, rot_a %7.1f, rotation of the test vector %.1f\n",
+         n_in * 1e3, n_setup * 1e3);
   printf("  RGSW_monomial_mul (%3u x %2u layers)  %10.1f  %10.1f  %8.2f\n", h + 1, r_prec, f_mono * 1e3, n_mono * 1e3, n_mono / f_mono);
   printf("  sub_a (%3u calls)                    %10.1f  %10.1f  %8.2f\n", h, f_suba * 1e3, n_suba * 1e3, n_suba / f_suba);
   printf("  sample extraction                    %10.1f  %10.1f  %8.2f\n", f_extract * 1e3, n_extract * 1e3, n_extract / f_extract);

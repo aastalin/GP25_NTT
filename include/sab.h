@@ -1,3 +1,4 @@
+/* Modified 2026: BACKEND=NTT hooks (integer NTT backend); see NTT_BACKEND.md. */
 #include <mosfhet.h>
 
 typedef struct _tmp_pool{

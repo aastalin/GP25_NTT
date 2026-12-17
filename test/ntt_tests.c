@@ -12,7 +12,11 @@
  *  4. external product, ell = 1, 2, 3: bit-exact against a schoolbook external
  *     product, and the decrypted error against the predicted variance
  *  5. CMUX, NCMUX, automorphism key switch, sample extraction, GP25 sub_a identity
+ *  6. the whole sparse blind rotation of src/zq_sab.c on toy rings (binary and
+ *     ternary, odd and even r_prec, in_N below, equal to and above N), against
+ *     the phase of the input: acc[j] must decrypt to tau(tv * X^E_j)
  *
+ * `pairs` (>= 1) counts uniformly random pairs; a few structured pairs are added.
  * Exit status 0 only if every check passes.
  */
 #include <math.h>
@@ -22,6 +26,7 @@
 #include <time.h>
 #include "zq.h"
 #include "zq_rlwe.h"
+#include "zq_sab.h"
 
 #define Q 0x3fffffffffff0001ULL
 typedef unsigned __int128 u128;
@@ -138,6 +143,10 @@ static void test_scalar(void){
     ok &= e <= (i128) (Q / 2) && e >= -(i128) (Q / 2);
   }
   check(ok, "zq_from_torus64 = round(t Q / 2^64) mod Q, zq_to_torus64 = round(x 2^64 / Q)");
+  /* the formula fixes the only tie and the wrap: t = 2^63 -> (Q+1)/2, t near 2^64 -> Q -> 0 */
+  check(zq_from_torus64(1ULL << 63) == (Q + 1) / 2 && zq_from_torus64(~0ULL) == 0
+        && zq_from_torus64(0) == 0 && zq_to_u64(Q - 1) == Q - 1,
+        "zq_from_torus64(2^63) = (Q+1)/2 (the tie rounds up), zq_from_torus64(2^64-1) = 0");
 
   ok = 1;
   for (uint32_t k = 1; k <= 62; k++){
@@ -206,23 +215,41 @@ static void test_ntt(int pairs){
   printf("     psi(N=2048) = %lu\n", (unsigned long) zq_ntt_psi(2048));
   check(ok, "NTT(a)[k] = a(psi^(2 brv(k)+1)) for N = 2, 4, 16, 2048; INTT(NTT(a)) = a");
 
+  /* the root itself is part of the key format: w = 7^((Q-1)/2^16) has order 2^16
+   * (7 is a non-residue), psi(N) = w^(2^15/N) */
+  {
+    const uint64_t w = ref_pow(7, (Q - 1) >> 16);
+    int okp = ref_pow(w, 1ULL << 15) == Q - 1 && zq_ntt_psi(2048) == 3710688476054411196ULL;
+    for (uint32_t n = 2; n <= (1u << 15); n *= 2) okp &= zq_ntt_psi(n) == ref_pow(w, (1u << 15) / n);
+    check(okp, "psi(N) = w^(2^15/N), w = 7^((Q-1)/2^16), N = 2 .. 2^15; psi(2048) = 3710688476054411196");
+  }
+
   /* products against schoolbook */
   const uint32_t N = 2048;
   zq_t * a = alloc_zq(N), * b = alloc_zq(N), * c1 = alloc_zq(N), * c2 = alloc_zq(N);
   int bad = 0;
   const double t0 = now();
-  for (int r = 0; r < pairs; r++){
+  int bad_edge = 0;
+  for (int r = 0; r < 6; r++){            /* structured pairs: all -1, ternary, sparse, near 0 and Q, X^(N-1) */
     random_poly(a, N, r < 5 ? r : 0);
     random_poly(b, N, r < 5 ? (r + 1) % 5 : 0);
     if (r == 5){ memset(a, 0, sizeof(zq_t) * N); memset(b, 0, sizeof(zq_t) * N); a[N - 1] = 1; b[N - 1] = Q - 1; }
     schoolbook(c1, a, b, N);
     zq_poly_mul(c2, a, b, N);
+    if (memcmp(c1, c2, sizeof(zq_t) * N)) bad_edge++;
+  }
+  for (int r = 0; r < pairs; r++){        /* uniformly random pairs */
+    random_poly(a, N, 0);
+    random_poly(b, N, 0);
+    schoolbook(c1, a, b, N);
+    zq_poly_mul(c2, a, b, N);
     if (memcmp(c1, c2, sizeof(zq_t) * N)) bad++;
   }
   char msg[200];
-  snprintf(msg, sizeof(msg), "N = 2048: %d random pairs, NTT product == schoolbook product (%d differ, %.1f s)",
+  snprintf(msg, sizeof(msg), "N = 2048: %d uniformly random pairs, NTT product == schoolbook product (%d differ, %.1f s)",
            pairs, bad, now() - t0);
-  check(bad == 0, msg);
+  check(bad == 0 && pairs >= 1, msg);
+  check(bad_edge == 0, "N = 2048: 6 structured pairs (all -1, ternary, sparse, near 0 and Q, X^(N-1) * -X^(N-1))");
   free(a); free(b); free(c1); free(c2);
 
   /* other sizes */
@@ -537,8 +564,144 @@ static void test_cmux_and_friends(void){
   env_free(&e);
 }
 
+/* ------------------------------------------------------------------------ */
+/* tau: X -> X^(2N-1) = X^-1, written out (independent of zq_poly_permute) */
+static void tau_ref(zq_t * out, const zq_t * in, uint32_t N){
+  out[0] = in[0];
+  for (uint32_t i = 1; i < N; i++) out[N - i] = in[i] ? Q - in[i] : 0;
+}
+
+/*
+ * GP25 sparse blind rotation (zq_sab_setup_tv_xb, zq_sab_sparse_mul,
+ * zq_sab_extract). The input key s = sum_t s_t Y^(c_t), c_0 > ... > c_(h-1),
+ * gaps gap_0 = in_N - c_0, gap_t = c_(t-1) - c_t, gap_h = c_(h-1). Each
+ * monomial multiplication shifts the accumulator array by gap_t, an entry that
+ * wraps around goes through tau (NCMUX), and every entry wraps exactly once
+ * because the gaps add up to in_N. Hence, with
+ *     E_j = rot_b[j] - sum_t s_t ra(j - c_t) mod 2N,
+ *     ra(k) = rot_a[k] for k >= 0, -rot_a[k + in_N] for k < 0 (negacyclic in Y),
+ * acc[j] decrypts to tau(tv * X^E_j), and the extracted LWE j to coefficient 0
+ * of tv * X^E_j (tau keeps coefficient 0).
+ */
+typedef struct { uint32_t N, in_N, h, r_prec, ternary, ell, bg, out_h; } br_cfg;
+
+static int blind_rotation_case(const br_cfg * cf, double * worst_log2){
+  const uint32_t N = cf->N, in_N = cf->in_N, h = cf->h, r_prec = cf->r_prec;
+  const double sigma = 0x1p-50;
+  zq_sab_keys k;
+  memset(&k, 0, sizeof(k));
+  k.N = N; k.in_N = in_N; k.h = h; k.r_prec = r_prec; k.ternary = cf->ternary != 0;
+  zq_gadget_init(&k.gad, cf->ell, cf->bg);
+  zq_gadget_init(&k.gad_ks, cf->ell, cf->bg);
+  zq_sab_keys_alloc(&k);
+  env_t e;
+  env_init(&e, N, cf->out_h, &k.gad, &k.gad_ks);
+
+  /* sparse input key: h positions with every gap < 2^r_prec (GP25 rejection sampling);
+   * at least one gap must use the top layer (>= 2^(r_prec-1)), otherwise a bug in the
+   * last layer or in the copy back for odd r_prec would not change any message */
+  uint32_t * c = (uint32_t *) malloc(sizeof(uint32_t) * h);
+  int64_t * sgn = (int64_t *) malloc(sizeof(int64_t) * h);
+  uint64_t * gap = (uint64_t *) malloc(sizeof(uint64_t) * (h + 1));
+  for (;;){
+    uint8_t * used = (uint8_t *) calloc(in_N, 1);
+    for (uint32_t t = 0; t < h; t++){
+      uint32_t x;
+      do x = (uint32_t) (rnd64() % in_N); while (used[x]);
+      used[x] = 1;
+    }
+    uint32_t t = 0;
+    for (int64_t x = in_N - 1; x >= 0; x--) if (used[x]) c[t++] = (uint32_t) x;   /* descending */
+    free(used);
+    gap[0] = in_N - c[0];
+    for (t = 1; t < h; t++) gap[t] = c[t - 1] - c[t];
+    gap[h] = c[h - 1];
+    int fits = 1, top = 0;
+    for (t = 0; t <= h; t++){ fits &= gap[t] < (1ULL << r_prec); top |= gap[t] >= (1ULL << (r_prec - 1)); }
+    if (fits && top) break;
+  }
+  for (uint32_t t = 0; t < h; t++) sgn[t] = cf->ternary && (rnd64() & 1) ? -1 : 1;
+
+  /* keys, in the order of the glue code (aut, then brk[t] / sign[t], then brk[h]) */
+  zq_t * s_aut = alloc_zq(N);
+  tau_ref(s_aut, e.s, N);
+  zq_kskey_encrypt_ntt(k.aut, s_aut, e.s_ntt, sigma, &g_rng, &e.ctx);
+  for (uint32_t t = 0; t <= h; t++){
+    for (uint32_t b = 0; b < r_prec; b++)
+      zq_rgsw_encrypt_monomial_ntt(zq_sab_brk(&k, t, b), (int64_t) ((gap[t] >> b) & 1), 0, e.s_ntt, sigma,
+                                   &g_rng, &e.ctx);
+    if (k.ternary && t < h)
+      zq_rgsw_encrypt_monomial_ntt(zq_sab_sign(&k, t), sgn[t] == -1, 0, e.s_ntt, sigma, &g_rng, &e.ctx);
+  }
+
+  /* test vector (trivial RLWE: a = 0, b uniform) and rotations */
+  zq_t * tv = alloc_zq(2 * (size_t) N);
+  random_poly(tv + N, N, 0);
+  uint64_t * rot_b = (uint64_t *) malloc(8 * (size_t) in_N), * rot_a = (uint64_t *) malloc(8 * (size_t) in_N);
+  for (uint32_t j = 0; j < in_N; j++){ rot_b[j] = rnd64() % (2 * N); rot_a[j] = rnd64() % (2 * N); }
+
+  zq_sab st;
+  zq_sab_init(&st, &k);
+  zq_sab_setup_tv_xb(&st, tv, rot_b);
+  zq_sab_sparse_mul(&st, rot_a);
+  zq_t * lwe = alloc_zq((size_t) in_N * (N + 1));
+  zq_sab_extract(&st, lwe);
+
+  int ok = 1;
+  long double mx = 0;
+  zq_t * rotated = alloc_zq(N), * expected = alloc_zq(2 * (size_t) N);
+  for (uint32_t j = 0; j < in_N; j++){
+    int64_t E = (int64_t) rot_b[j];
+    for (uint32_t t = 0; t < h; t++){
+      const int64_t idx = (int64_t) j - (int64_t) c[t];
+      const int64_t ra = idx >= 0 ? (int64_t) rot_a[idx] : -(int64_t) rot_a[idx + in_N];
+      E -= sgn[t] * ra;
+    }
+    E %= 2 * (int64_t) N;
+    if (E < 0) E += 2 * (int64_t) N;
+    mul_monomial_ref(rotated, tv + N, (uint64_t) E, N);
+    tau_ref(expected, rotated, N);
+    /* err_stats compares the phase of an RLWE [2][N] with an expected phase [N] */
+    err_stats(zq_sab_acc_rlwe(&st, j), expected, &e, &mx);
+    const int64_t d = centered(zq_sub(zq_lwe_phase(lwe + (size_t) j * (N + 1), e.s, N), rotated[0]));
+    if (fabsl((long double) d) > mx) mx = fabsl((long double) d);
+  }
+  ok &= mx < 0x1p50L;   /* a wrong exponent gives errors of size ~Q/2 = 2^61 */
+  *worst_log2 = mx > 0 ? (double) log2l(mx) : 0.0;
+
+  free(rotated); free(expected); free(lwe); free(tv); free(rot_b); free(rot_a); free(s_aut);
+  free(c); free(sgn); free(gap);
+  zq_sab_free(&st);
+  zq_sab_keys_free(&k);
+  env_free(&e);
+  return ok;
+}
+
+static void test_blind_rotation(void){
+  printf("6. sparse blind rotation (src/zq_sab.c) on toy rings, against the phase of the input\n");
+  const br_cfg cfgs[] = {
+    /*  N  in_N  h  r_prec ternary ell bg out_h */
+    {  64,  32,  3,   5,     0,     1, 23,  32},   /* odd r_prec (copy back), in_N < N   */
+    {  64,  64,  4,   6,     1,     2, 16,  32},   /* even r_prec, ternary, ell = 2      */
+    {  32, 128,  5,   7,     1,     3, 16,  16},   /* in_N > N, odd r_prec, ell = 3      */
+    {  64,  64,  1,   7,     0,     1, 23,  32},   /* h = 1, c_0 = 0: gap_0 = in_N       */
+    { 128,  64,  6,   6,     1,     1, 23,  64},   /* in_N < N, even r_prec, ternary     */
+  };
+  for (size_t i = 0; i < sizeof(cfgs) / sizeof(cfgs[0]); i++){
+    const br_cfg * cf = &cfgs[i];
+    double w = 0;
+    const int ok = blind_rotation_case(cf, &w);
+    char msg[240];
+    snprintf(msg, sizeof(msg), "N = %u, in_N = %u, h = %u, r_prec = %u, %s, ell = %u, Bg = 2^%u: every acc[j] "
+             "decrypts to tau(tv X^E_j) and every LWE to its coefficient 0 (max error 2^%.1f)",
+             cf->N, cf->in_N, cf->h, cf->r_prec, cf->ternary ? "ternary" : "binary", cf->ell, cf->bg, w);
+    check(ok, msg);
+  }
+}
+
 int main(int argc, char ** argv){
   const int pairs = argc > 1 ? atoi(argv[1]) : 1000;
+  if (pairs < 1){ fprintf(stderr, "usage: %s [pairs >= 1]\n", argv[0]); return 2; }
   zq_rng_init(&g_rng, (const uint8_t *) "gp25-ntt unit tests", 19);
   printf("Z_Q backend: %s, Q = %lu (%u bits)\n", zq_backend_name(), (unsigned long) zq_q_u64(), zq_bits());
   if (zq_q_u64() != Q){ printf("unexpected Q\n"); return 1; }
@@ -548,6 +711,7 @@ int main(int argc, char ** argv){
   test_gadget();
   test_extprod();
   test_cmux_and_friends();
+  test_blind_rotation();
   printf("%s: %d failure(s), %.1f s\n", g_fail ? "FAILED" : "ALL PASSED", g_fail, now() - t0);
   return g_fail ? 1 : 0;
 }

@@ -30,8 +30,8 @@ static void * zq_alloc(size_t bytes){
 /* ------------------------------------------------------------------------ */
 
 void zq_gadget_init(zq_gadget * g, uint32_t ell, uint32_t bg_bit){
-  if (ell < 1 || ell > ZQ_MAX_ELL || bg_bit < 2 || ell * bg_bit > zq_bits()){
-    fprintf(stderr, "zq: unsupported gadget ell=%u Bg_bit=%u (need 1<=ell<=%d, ell*Bg_bit<=%u)\n",
+  if (ell < 1 || ell > ZQ_MAX_ELL || bg_bit < 2 || (uint64_t) ell * bg_bit > zq_bits()){
+    fprintf(stderr, "zq: unsupported gadget ell=%u Bg_bit=%u (need 1<=ell<=%d, Bg_bit>=2, ell*Bg_bit<=%u)\n",
             ell, bg_bit, ZQ_MAX_ELL, zq_bits());
     abort();
   }
@@ -90,7 +90,7 @@ zq_t zq_rng_uniform(zq_rng * r){
 }
 
 double zq_rng_normal(zq_rng * r){
-  /* u in (0, 1): 53 random bits + 1/2 ulp, never 0 */
+  /* u = (53 random bits + 1/2) * 2^-53, the sum rounded to a double: u in (0, 1], never 0 */
   const double u1 = ((double) (zq_rng_u64(r) >> 11) + 0.5) * 0x1p-53;
   const double u2 = ((double) (zq_rng_u64(r) >> 11) + 0.5) * 0x1p-53;
   return sqrt(-2. * log(u1)) * cos(2. * M_PI * u2);

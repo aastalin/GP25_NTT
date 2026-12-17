@@ -11,10 +11,11 @@
  *   rgsw   [2*ell][2][N]  NTT domain. Row i < ell encrypts 0 with m*g_i added
  *                         to a; row ell+i encrypts 0 with m*g_i added to b
  *                         (same row order as MOSFHET's TRGSW for k = 1).
- *   kskey  [ell][2][N]    NTT domain. Row j encrypts s_in * g_j under s.
+ *   kskey  [ell][2][N]    NTT domain. Row j encrypts s_from * g_j under s, where
+ *                         s_from is the key switched from (s(X^(2N-1)) for NCMUX).
  *
  * Gadget (approximate, Q is not a power of two):
- *   B = 2^bg_bit, g_i = round(Q / B^(i+1)), i = 0..ell-1, ell*bg_bit <= 62.
+ *   B = 2^bg_bit, g_i = round(Q / B^(i+1)), i = 0..ell-1, bg_bit >= 2, ell*bg_bit <= 62.
  *   decomposition of x in Z_Q:
  *     y = round(x * B^ell / Q) mod B^ell                  (zq_scale_round_pow2)
  *     z = (y + sum_i (B/2) * B^i) mod B^ell

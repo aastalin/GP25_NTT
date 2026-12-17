@@ -1,3 +1,4 @@
+# Modified 2026: optional integer NTT backend (BACKEND=NTT) and test options; see NTT_BACKEND.md.
 MOSFHET_DIR = ./src/mosfhet
 include $(MOSFHET_DIR)/Makefile.def
 INCLUDE_DIRS += ./include/
@@ -8,33 +9,49 @@ SRC = sparse_amortized_bootstrap.c
 SRC_SELF = $(addprefix ./src/, $(SRC))
 
 # Optional integer-NTT backend for the output ring (see NTT_BACKEND.md).
-# Nothing below changes the default build.
+# Nothing below changes the default build. Give the options on the make command
+# line (the empty defaults keep variables of the same name in the environment
+# out), and use make -B when changing them:
 #   make -B BACKEND=NTT   output ring over Z_Q, Q = 2^62 - 2^16 + 1
-#   SEED=n                deterministic randomness (FFT and NTT builds alike)
+#   SEED=n                deterministic randomness, tests only (FFT and NTT builds alike)
 #   NOISE=1               MEASURE_NOISE report
-#   TIMING=1              CMUX micro-benchmark FFT vs NTT and stage times (with BACKEND=NTT)
-#   HASH=1                SHAKE256 of the accumulator array at every checkpoint (with BACKEND=NTT)
-#   DUMP=dir              HASH=1 plus binary dumps of the first bootstrap (with BACKEND=NTT)
+#   TIMING=1              CMUX micro-benchmark FFT vs NTT and stage times (BACKEND=NTT only)
+#   HASH=1                SHAKE256 of the accumulator array at every checkpoint (BACKEND=NTT only)
+#   DUMP=dir              HASH=1 plus binary dumps of the first bootstrap (BACKEND=NTT only)
+# NOISE, TIMING and HASH are off when empty or 0.
+BACKEND =
+SEED =
+NOISE =
+TIMING =
+HASH =
+DUMP =
+ntt_on = $(filter-out 0,$(strip $(1)))
 NTT_SRC = $(addprefix ./src/, zq.c zq_rlwe.c zq_sab.c)
 NTT_FLAGS =
-ifeq ($(BACKEND),NTT)
+ifneq ($(filter-out NTT,$(BACKEND)),)
+$(error BACKEND=$(BACKEND): the only alternative backend is BACKEND=NTT)
+endif
+ifeq ($(strip $(BACKEND)),NTT)
 SRC_SELF += $(NTT_SRC) ./src/sab_ntt.c
 NTT_FLAGS += -DBACKEND_NTT
+else ifneq ($(call ntt_on,$(TIMING))$(call ntt_on,$(HASH))$(strip $(DUMP)),)
+$(error TIMING, HASH and DUMP need BACKEND=NTT)
 endif
-ifdef SEED
-NTT_FLAGS += -DFIXED_SEED=$(SEED)ULL
+ifneq ($(strip $(SEED)),)
+NTT_FLAGS += -DFIXED_SEED=$(strip $(SEED))ULL
+$(info SEED=$(strip $(SEED)): deterministic randomness, for tests only)
 endif
-ifdef NOISE
+ifneq ($(call ntt_on,$(NOISE)),)
 NTT_FLAGS += -DMEASURE_NOISE
 endif
-ifdef TIMING
+ifneq ($(call ntt_on,$(TIMING)),)
 NTT_FLAGS += -DSAB_TIMING
 endif
-ifdef HASH
+ifneq ($(call ntt_on,$(HASH)),)
 NTT_FLAGS += -DNTT_HASH
 endif
-ifdef DUMP
-NTT_FLAGS += -DNTT_HASH '-DNTT_DUMP_DIR="$(DUMP)"'
+ifneq ($(strip $(DUMP)),)
+NTT_FLAGS += -DNTT_HASH '-DNTT_DUMP_DIR="$(strip $(DUMP))"'
 endif
 
 all: main

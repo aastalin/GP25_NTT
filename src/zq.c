@@ -62,6 +62,8 @@ zq_t zq_from_int64(int64_t x){
   return (zq_t) (r < 0 ? r + (int64_t) ZQ_Q : r);
 }
 
+uint64_t zq_to_u64(zq_t a){ return a; }
+
 int64_t zq_to_centered(zq_t a){
   return a > ZQ_Q / 2 ? (int64_t) a - (int64_t) ZQ_Q : (int64_t) a;
 }
@@ -120,12 +122,12 @@ static uint32_t bit_reverse(uint32_t x, uint32_t bits){
 }
 
 static uint32_t log2_exact(uint32_t N){
-  uint32_t l = 0;
-  while ((1u << l) < N) l++;
-  if ((1u << l) != N || l < 1 || l > ZQ_MAX_LOG_N){
+  if (N < 2 || (N & (N - 1)) || N > (1u << ZQ_MAX_LOG_N)){
     fprintf(stderr, "zq: unsupported NTT size N=%u\n", N);
     abort();
   }
+  uint32_t l = 0;
+  while ((1u << l) < N) l++;
   return l;
 }
 
@@ -138,7 +140,7 @@ zq_t zq_ntt_psi(uint32_t N){
   return psi;
 }
 
-/* Built on first use for each N. Not thread-safe (the reference is single-threaded). */
+/* Built on first use for each N. Not thread-safe (see zq.h). */
 static const ntt_table * get_table(uint32_t N){
   const uint32_t logN = log2_exact(N);
   if (ntt_tables[logN]) return ntt_tables[logN];

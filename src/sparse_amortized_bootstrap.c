@@ -1,3 +1,4 @@
+/* Modified 2026: BACKEND=NTT dispatch to src/sab_ntt.c (integer NTT backend); see NTT_BACKEND.md. */
 #include <sab.h>
 
 uint64_t get_min_prec(TRLWE_Key key){

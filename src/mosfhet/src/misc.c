@@ -1,3 +1,4 @@
+// Modified 2026 (GP25 NTT backend): FIXED_SEED test option, make SEED=n; see NTT_BACKEND.md of GP25.
 #include "mosfhet.h"
 
 #ifdef TORUS32
@@ -34,6 +35,8 @@ Torus int2torus(uint64_t x, int log_scale){
 // reproducible test runs only. NOT a secure random source.
 void generate_rnd_seed(uint64_t * p){
   static uint64_t counter = 0;
+  if (counter == 0)
+    fprintf(stderr, "FIXED_SEED=%llu: deterministic randomness, for tests only\n", (unsigned long long) (FIXED_SEED));
   for (int i = 0; i < 4; i++){
     uint64_t z = (uint64_t) (FIXED_SEED) + 0x9e3779b97f4a7c15ULL * (++counter);
     z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;

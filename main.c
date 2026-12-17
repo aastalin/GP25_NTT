@@ -1,3 +1,4 @@
+/* Modified 2026: 64-byte alignment of the LUT arrays and the SAB_TIMING hook; see NTT_BACKEND.md. */
 #include <sab.h>
 #include <benchmark_util.h>
 

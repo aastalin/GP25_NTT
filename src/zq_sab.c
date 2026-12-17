@@ -29,7 +29,7 @@ static void * zq_sab_alloc(size_t bytes){
 
 static uint32_t log2_u32(uint32_t x){
   uint32_t l = 0;
-  while ((1u << l) < x) l++;
+  while (l < 31 && (1u << l) < x) l++;
   return l;
 }
 

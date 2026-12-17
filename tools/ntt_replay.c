@@ -3,16 +3,24 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  *
- *   make ntt_replay && ./ntt_replay <dump dir>
+ *   make ntt_replay && ./ntt_replay <dump dir> [--call1]
  *
  * The dump directory comes from `make BACKEND=NTT DUMP=<dir> ...; ./main`
  * (first bootstrap). This program uses only the dumped inputs (keys in the
  * NTT domain, tv, the input RLWE) and checks:
  *   - rot_b, rot_a and tv_zq recomputed from the 2^64 inputs,
- *   - every bootstrapping / sign key decrypts to the expected bit,
+ *   - every bootstrapping / sign key decrypts to the expected bit, and every
+ *     row j of the automorphism key to s(X^(2N-1)) * aut_ks_g_j,
  *   - every checkpoint hash of call 0 in hashes.txt (acc_tv, each layer, each
  *     sub_a, acc_final, lwe_zq, lwe_t64) and the chain hash,
- *   - acc_tv.bin, acc_t0_l0.bin, acc_final.bin, lwe_zq.bin, lwe_t64.bin word by word.
+ *   - acc_tv.bin, acc_t0_l0.bin, acc_t0_mono.bin, acc_t0_suba.bin, acc_final.bin,
+ *     lwe_zq.bin, lwe_t64.bin word by word.
+ * out_rlwe.bin is only checked against its line in hashes.txt: it comes from
+ * the unchanged 2^64 packing and HW-reducing key switches, whose keys are not
+ * dumped, so it cannot be recomputed here.
+ * --call1: out_rlwe.bin is also the input of the second bootstrap, so the
+ * call-1 checkpoints from acc_tv to lwe_t64 are replayed and compared too
+ * (the out_rlwe digest of call 1 is taken from hashes.txt for its chain).
  * Exit status 0 only if everything matches. This is also the template for
  * checking a GPU implementation against the reference.
  */
@@ -109,25 +117,28 @@ static int g_nh = 0, g_pos = 0;
 static char g_chain_hex[65] = "";
 static uint8_t g_chain[32];
 
-static void load_hashes(void){
+static void load_hashes(long want_call){
   char p[4096], line[512];
   path_of(p, sizeof(p), "hashes.txt");
   FILE * f = fopen(p, "r");
   if (!f){ perror(p); exit(2); }
   int cap = 1024;
+  free(g_h);
   g_h = (hline *) malloc(sizeof(hline) * cap);
+  g_nh = g_pos = 0;
+  g_chain_hex[0] = 0;
   while (fgets(line, sizeof(line), f)){
     long call = -1, t = 0, layer = 0;
     char kind[32] = "", hex[65] = "";
     if (sscanf(line, "call=%ld kind=%31s t=%ld layer=%ld words=%*s shake256=%64s", &call, kind, &t, &layer, hex) == 5){
-      if (call != 0) continue;
+      if (call != want_call) continue;
       if (g_nh == cap){ cap *= 2; g_h = (hline *) realloc(g_h, sizeof(hline) * cap); }
       strcpy(g_h[g_nh].kind, kind);
       g_h[g_nh].t = t;
       g_h[g_nh].layer = layer;
       strcpy(g_h[g_nh].hex, hex);
       g_nh++;
-    }else if (sscanf(line, "call=%ld kind=chain shake256=%64s", &call, hex) == 2 && call == 0){
+    }else if (sscanf(line, "call=%ld kind=chain shake256=%64s", &call, hex) == 2 && call == want_call){
       strcpy(g_chain_hex, hex);
     }
   }
@@ -162,26 +173,93 @@ static void expect_hash(const char * kind, long t, long layer, const uint64_t * 
 }
 
 /* ---- replay ---------------------------------------------------------------- */
-typedef struct { size_t words; int l0_checked, l0_ok, tv_ok; } replay_state;
+typedef struct { size_t words; int files, l0_checked, l0_ok, tv_ok, mono_ok, suba_ok; } replay_state;
 
 static void hook(void * user, int kind, uint32_t t, uint32_t layer, const zq_t * acc){
   replay_state * r = (replay_state *) user;
   if (kind == ZQ_SAB_CP_TV){
     expect_hash("acc_tv", 0, 0, acc, r->words);
-    r->tv_ok = same_as_file("acc_tv.bin", acc, r->words);
+    if (r->files) r->tv_ok = same_as_file("acc_tv.bin", acc, r->words);
   }else if (kind == ZQ_SAB_CP_LAYER){
     expect_hash("acc_layer", t, layer, acc, r->words);
-    if (t == 0 && layer == 0){ r->l0_checked = 1; r->l0_ok = same_as_file("acc_t0_l0.bin", acc, r->words); }
+    if (r->files && t == 0 && layer == 0){ r->l0_checked = 1; r->l0_ok = same_as_file("acc_t0_l0.bin", acc, r->words); }
     if (layer == 0){ printf("     monomial_mul %u ...\r", t); fflush(stdout); }
+  }else if (kind == ZQ_SAB_CP_MONO){
+    if (r->files && t == 0) r->mono_ok = same_as_file("acc_t0_mono.bin", acc, r->words);
   }else if (kind == ZQ_SAB_CP_SUBA){
     expect_hash("acc_sub_a", t, 0, acc, r->words);
+    if (r->files && t == 0) r->suba_ok = same_as_file("acc_t0_suba.bin", acc, r->words);
   }
+}
+
+/* Replays one bootstrap call from its input (call 0: input_rlwe.bin, call 1: out_rlwe.bin)
+ * and compares its checkpoint hashes; call 0 also compares the dumped arrays. */
+static void replay_call(long call, const zq_sab_keys * k, const zq_t * tv, const uint64_t * rot_b,
+                        const uint64_t * rot_a){
+  const uint32_t N = k->N, in_N = k->in_N;
+  load_hashes(call);
+  memset(g_chain, 0, sizeof(g_chain));
+  g_hash_bad = 0;
+  zq_sab st;
+  zq_sab_init(&st, k);
+  replay_state rs = { .words = (size_t) in_N * 2 * N, .files = call == 0 };
+  st.hook = hook;
+  st.hook_user = &rs;
+  zq_sab_setup_tv_xb(&st, tv, rot_b);
+  zq_sab_sparse_mul(&st, rot_a);
+  printf("                                   \r");
+  expect_hash("acc_final", 0, 0, st.acc, rs.words);
+  if (call == 0){
+    check(rs.tv_ok, "acc_tv.bin (after setup_tv_xb) identical");
+    check(rs.l0_checked && rs.l0_ok, "acc_t0_l0.bin (after CMUX layer 0 of monomial_mul 0) identical");
+    check(rs.mono_ok, "acc_t0_mono.bin (after monomial_mul 0) identical");
+    check(rs.suba_ok, "acc_t0_suba.bin (after sub_a 0) identical");
+    check(same_as_file("acc_final.bin", st.acc, rs.words), "acc_final.bin (after the blind rotation) identical");
+  }
+
+  const size_t lw = (size_t) in_N * (N + 1);
+  zq_t * lwe = (zq_t *) malloc(8 * lw);
+  uint64_t * lwe64 = (uint64_t *) malloc(8 * lw);
+  zq_sab_extract(&st, lwe);
+  for (size_t i = 0; i < lw; i++) lwe64[i] = zq_to_torus64(lwe[i]);
+  expect_hash("lwe_zq", 0, 0, lwe, lw);
+  expect_hash("lwe_t64", 0, 0, lwe64, lw);
+  if (call == 0){
+    check(same_as_file("lwe_zq.bin", lwe, lw), "lwe_zq.bin (sample extraction in Z_Q) identical");
+    check(same_as_file("lwe_t64.bin", lwe64, lw), "lwe_t64.bin (LWE switched to 2^64) identical");
+  }
+
+  /* The output RLWE comes from the unchanged 2^64 packing and HW-reducing key
+   * switches (keys not dumped). Call 0: check out_rlwe.bin against its hash line.
+   * Call 1: its output is not dumped; take the digest from hashes.txt for the chain. */
+  if (call == 0){
+    const int bad_before = g_hash_bad;
+    uint64_t * out = (uint64_t *) load("out_rlwe.bin", 2 * (size_t) in_N, 1);
+    expect_hash("out_rlwe", 0, 0, out, 2 * (size_t) in_N);
+    check(g_hash_bad == bad_before, "out_rlwe.bin agrees with its hash line (not recomputed: 2^64 key switches)");
+    free(out);
+  }else if (g_pos < g_nh && !strcmp(g_h[g_pos].kind, "out_rlwe")){
+    uint8_t d[32];
+    for (int i = 0; i < 32; i++){ unsigned v; sscanf(g_h[g_pos].hex + 2 * i, "%2x", &v); d[i] = (uint8_t) v; }
+    chain_add(d);
+    g_pos++;
+  }
+  char chex[65], msg[200];
+  hex32(chex, g_chain);
+  snprintf(msg, sizeof(msg), "%d checkpoint hashes of call %ld identical (%d differ, %d in file)%s", g_pos, call,
+           g_hash_bad, g_nh, call ? ", out_rlwe digest taken from the file" : "");
+  check(g_nh > 0 && g_hash_bad == 0 && g_pos == g_nh, msg);
+  snprintf(msg, sizeof(msg), "chain hash of call %ld identical", call);
+  check(g_chain_hex[0] && !strcmp(chex, g_chain_hex), msg);
+  free(lwe); free(lwe64);
+  zq_sab_free(&st);
 }
 
 static uint64_t torus2int64(uint64_t x, uint32_t l){ return (x + (1ULL << (63 - l))) >> (64 - l); }
 
 int main(int argc, char ** argv){
-  if (argc != 2){ fprintf(stderr, "usage: %s <dump dir>\n", argv[0]); return 2; }
+  const int call1 = argc == 3 && !strcmp(argv[2], "--call1");
+  if (argc != 2 && !call1){ fprintf(stderr, "usage: %s <dump dir> [--call1]\n", argv[0]); return 2; }
   g_dir = argv[1];
   const double t_start = (double) clock() / CLOCKS_PER_SEC;
   zq_sab_keys k;
@@ -194,11 +272,12 @@ int main(int argc, char ** argv){
   const uint32_t b_prec = (uint32_t) manifest_u64("b_prec");
   const uint32_t N = k.N, in_N = k.in_N;
   zq_gadget_init(&k.gad, (uint32_t) manifest_u64("gadget_ell"), (uint32_t) manifest_u64("gadget_Bg_bit"));
-  zq_gadget_init(&k.gad_ks, (uint32_t) manifest_u64("ks_ell"), (uint32_t) manifest_u64("ks_Bg_bit"));
+  zq_gadget_init(&k.gad_ks, (uint32_t) manifest_u64("aut_ks_ell"), (uint32_t) manifest_u64("aut_ks_Bg_bit"));
   printf("ntt_replay %s: N=%u in_N=%u h=%u r_prec=%u b_prec=%u %s ell=%u Bg=2^%u\n", g_dir, N, in_N, k.h, k.r_prec,
          b_prec, k.ternary ? "ternary" : "binary", k.gad.ell, k.gad.bg_bit);
-  check(manifest_u64("Q") == zq_q_u64() && manifest_u64("ntt_psi") == zq_ntt_psi(N) &&
-        manifest_u64("gadget_g0") == k.gad.g[0], "manifest: Q, psi and g0 agree with this build");
+  check(manifest_u64("Q") == zq_q_u64() && manifest_u64("ntt_psi") == zq_to_u64(zq_ntt_psi(N)) &&
+        manifest_u64("gadget_g0") == zq_to_u64(k.gad.g[0]) && manifest_u64("aut_ks_g0") == zq_to_u64(k.gad_ks.g[0]),
+        "manifest: Q, psi, g0 and aut_ks_g0 agree with this build");
 
   /* keys */
   const size_t rgsw = zq_sab_rgsw_words(&k);
@@ -252,6 +331,24 @@ int main(int argc, char ** argv){
     snprintf(msg, sizeof(msg), "bootstrapping%s keys decrypt to the gaps (and signs) of sk_in, max |noise| = %ld (2^%.1f)",
              k.ternary ? " and sign" : "", (long) worst, worst > 0 ? log2((double) worst) : 0.0);
     check(ok && worst < (1L << 18), msg);
+
+    /* automorphism key (NCMUX): row j must have phase s(X^(2N-1)) aut_ks_g_j + e */
+    zq_poly_permute(gs, s, 2 * (uint64_t) N - 1, N);
+    worst = 0;
+    for (uint32_t j = 0; j < k.gad_ks.ell; j++){
+      memcpy(row, k.aut + (size_t) j * 2 * N, 16 * N);
+      zq_ntt_inverse(row, N);
+      zq_ntt_inverse(row + N, N);
+      zq_rlwe_phase(ph, row, s_ntt, &c);
+      for (uint32_t i = 0; i < N; i++){
+        const int64_t e = zq_to_centered(zq_sub(ph[i], zq_mul(gs[i], k.gad_ks.g[j])));
+        if (e > worst) worst = e;
+        if (-e > worst) worst = -e;
+      }
+    }
+    snprintf(msg, sizeof(msg), "automorphism key decrypts to s(X^(2N-1)) * aut_ks_g_j, max |noise| = %ld (2^%.1f)",
+             (long) worst, worst > 0 ? log2((double) worst) : 0.0);
+    check(worst < (1L << 18), msg);
     free(s_ntt); free(row); free(ph); free(gs);
     zq_ctx_free(&c);
   }
@@ -276,45 +373,16 @@ int main(int argc, char ** argv){
     free(rb); free(ra);
   }
 
-  /* the blind rotation */
-  load_hashes();
-  memset(g_chain, 0, sizeof(g_chain));
-  zq_sab st;
-  zq_sab_init(&st, &k);
-  replay_state rs = { .words = (size_t) in_N * 2 * N };
-  st.hook = hook;
-  st.hook_user = &rs;
-  zq_sab_setup_tv_xb(&st, tv, rot_b);
-  zq_sab_sparse_mul(&st, rot_a);
-  printf("                                   \r");
-  expect_hash("acc_final", 0, 0, st.acc, rs.words);
-  check(rs.tv_ok, "acc_tv.bin (after setup_tv_xb) identical");
-  check(rs.l0_checked && rs.l0_ok, "acc_t0_l0.bin (after CMUX layer 0 of monomial_mul 0) identical");
-  check(same_as_file("acc_final.bin", st.acc, rs.words), "acc_final.bin (after the blind rotation) identical");
-
-  const size_t lw = (size_t) in_N * (N + 1);
-  zq_t * lwe = (zq_t *) malloc(8 * lw);
-  uint64_t * lwe64 = (uint64_t *) malloc(8 * lw);
-  zq_sab_extract(&st, lwe);
-  for (size_t i = 0; i < lw; i++) lwe64[i] = zq_to_torus64(lwe[i]);
-  expect_hash("lwe_zq", 0, 0, lwe, lw);
-  expect_hash("lwe_t64", 0, 0, lwe64, lw);
-  check(same_as_file("lwe_zq.bin", lwe, lw), "lwe_zq.bin (sample extraction in Z_Q) identical");
-  check(same_as_file("lwe_t64.bin", lwe64, lw), "lwe_t64.bin (LWE switched to 2^64) identical");
-
-  /* the output RLWE comes from the unchanged 2^64 key switches: take its digest from the file */
-  if (g_pos < g_nh && !strcmp(g_h[g_pos].kind, "out_rlwe")){
-    uint8_t d[32];
-    for (int i = 0; i < 32; i++){ unsigned v; sscanf(g_h[g_pos].hex + 2 * i, "%2x", &v); d[i] = (uint8_t) v; }
-    chain_add(d);
-    g_pos++;
+  /* the blind rotation of call 0 (and of call 1, whose input is out_rlwe.bin) */
+  replay_call(0, &k, tv, rot_b, rot_a);
+  if (call1){
+    uint64_t * out = (uint64_t *) load("out_rlwe.bin", 2 * (size_t) in_N, 1);
+    uint64_t * rb = (uint64_t *) malloc(8 * in_N), * ra = (uint64_t *) malloc(8 * in_N);
+    zq_sab_rot_b(rb, out + in_N, in_N, N, b_prec);
+    zq_sab_rot_a(ra, out, in_N, N);
+    replay_call(1, &k, tv, rb, ra);
+    free(out); free(rb); free(ra);
   }
-  char chex[65];
-  hex32(chex, g_chain);
-  char msg[200];
-  snprintf(msg, sizeof(msg), "%d checkpoint hashes of call 0 identical (%d differ, %d in file)", g_pos, g_hash_bad, g_nh);
-  check(g_hash_bad == 0 && g_pos == g_nh, msg);
-  check(!strcmp(chex, g_chain_hex), "chain hash of call 0 identical");
   printf("%s (%.0f s CPU)\n", g_fail ? "REPLAY FAILED" : "REPLAY OK", (double) clock() / CLOCKS_PER_SEC - t_start);
   return g_fail ? 1 : 0;
 }
