@@ -174,12 +174,18 @@ and LUT for the same `SEED`).
   about 2^12 in Z_Q, the same relative noise as the FFT keys.
 * RLWE encryption under s: N uniform elements for a, then for i = 0 .. N-1
   `b_i = (a s)_i + noise_i + m_i`.
-* Order: the automorphism key (rows j = 0 .. ell_ks-1, encrypting
-  s(X^(2N-1)) g_j); then, walking the input key from coefficient in_N-1
-  down to 0 exactly like `new_sparse_amortized_bootstrapping`, for each
-  non-zero coefficient t the r_prec RGSW of the bits of its gap (rows 0 ..
-  2ell-1 each), followed by its sign RGSW when the key is ternary; last,
-  the r_prec RGSW of the bits of the last gap (`previous`).
+* Gaps: let c_0 > c_1 > ... > c_(h-1) be the indices of the h non-zero
+  coefficients of the input key. Then gap_0 = in_N - c_0,
+  gap_t = c_(t-1) - c_t for 0 < t < h, and gap_h = c_(h-1); they sum to
+  in_N and each must be < 2^r_prec. `brk[t][b]` encrypts bit b of gap_t
+  (m = 0 or 1, monomial X^0) and, for ternary keys, `sign[t]` encrypts
+  [s_in[c_t] == -1]. This is the walk of `new_sparse_amortized_bootstrapping`
+  (`previous` starts at in_N).
+* Order in the stream: the automorphism key (rows j = 0 .. ell_ks-1,
+  encrypting s(X^(2N-1)) g_j); then for t = 0 .. h-1 the r_prec RGSW
+  `brk[t][0 .. r_prec-1]` (rows 0 .. 2ell-1 each), followed by `sign[t]`
+  when the key is ternary; last, `brk[h][0 .. r_prec-1]`. The manifest of a
+  dump repeats sigma, the gaps and this order.
 
 ## 6. Checkpoint hashes (`HASH=1` or `DUMP=dir`)
 

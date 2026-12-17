@@ -62,6 +62,7 @@ struct _NTT_SAB {
   zq_sab st;               /* accumulators [in_N][2][N] + ping-pong block */
   zq_ctx ctx;              /* scratch for key generation and measurements */
   uint32_t N, in_N, h, r_prec, b_prec;
+  double sigma;            /* relative noise of the Z_Q keys (MOSFHET sigma of the output key) */
   zq_t * s_out;            /* [N]    output secret key (coefficients, Z_Q) */
   zq_t * s_out_ntt;        /* [N]    NTT(s_out) */
   zq_t * tv;               /* [2][N] test vector in Z_Q */
@@ -177,15 +178,18 @@ static void ntt_write_manifest(struct _NTT_SAB * z){
   fprintf(f, "automorphism_gen = %u\n", 2 * z->N - 1);
   fprintf(f, "ntt_psi = %lu\n", (unsigned long) zq_ntt_psi(z->N));
   fprintf(f, "ntt_definition = NTT(a)[k] = a(psi^(2*brv(k)+1)) mod Q, k = 0..N-1, brv = bit reversal on log2(N) bits\n");
+  fprintf(f, "sigma = %a (%.17g), noise = llround(z * sigma * double(Q)), z standard normal (Box-Muller)\n", z->sigma, z->sigma);
+  fprintf(f, "gaps = c_0 > c_1 > ... > c_(h-1) the non-zero coefficients of sk_in; gap_0 = in_N - c_0, gap_t = c_(t-1) - c_t, gap_h = c_(h-1)\n");
+  fprintf(f, "key_order = key_aut rows; then for t = 0 .. h-1: key_brk[t][0 .. r_prec-1] (then key_sign[t] if ternary); then key_brk[h][0 .. r_prec-1]\n");
   fprintf(f, "seed = %s\n", z->seed_desc);
   fprintf(f, "word = uint64 little endian; Z_Q values canonical in [0, Q)\n");
   fprintf(f, "hash = SHAKE256 with 32-byte output over the raw little-endian words of the whole array\n");
   fprintf(f, "files:\n");
   fprintf(f, "  sk_in.bin        int64  [in_N]                   input secret key (2^64 side), coefficients\n");
   fprintf(f, "  sk_out_zq.bin    uint64 [N]                      output secret key in Z_Q, coefficients\n");
-  fprintf(f, "  key_brk.bin      uint64 [h+1][r_prec][2*ell][2][N]  NTT domain, RGSW(bit b of gap t)\n");
+  fprintf(f, "  key_brk.bin      uint64 [h+1][r_prec][2*ell][2][N]  NTT domain, key_brk[t][b] = RGSW(bit b of gap_t)\n");
   if (k->ternary)
-    fprintf(f, "  key_sign.bin     uint64 [h][2*ell][2][N]         NTT domain, RGSW(s_t == -1)\n");
+    fprintf(f, "  key_sign.bin     uint64 [h][2*ell][2][N]         NTT domain, key_sign[t] = RGSW(sk_in[c_t] == -1)\n");
   fprintf(f, "  key_aut.bin      uint64 [ks_ell][2][N]           NTT domain, RLWE_s(s(X^(2N-1)) * ks_g_j)\n");
   fprintf(f, "  input_rlwe.bin   uint64 [2][in_N]                bootstrap input over 2^64 (a, then b)\n");
   fprintf(f, "  tv_torus64.bin   uint64 [2][N]                   test vector over 2^64 (a, then b)\n");
@@ -268,6 +272,7 @@ struct _NTT_SAB * ntt_sab_new(SAB_Key sab, TRLWE_Key input_key, TRGSW_Key output
   /* the same output secret key, coefficients as integers in Z_Q */
   const TRLWE_Key sk = output_key->trlwe_key;
   const double sigma = sk->sigma;           /* relative, as in MOSFHET (2^-50 here) */
+  z->sigma = sigma;
   z->s_out = (zq_t *) ntt_alloc(sizeof(zq_t) * N);
   z->s_out_ntt = (zq_t *) ntt_alloc(sizeof(zq_t) * N);
   for (uint32_t i = 0; i < N; i++) z->s_out[i] = zq_from_int64((int64_t) sk->s[0]->coeffs[i]);
