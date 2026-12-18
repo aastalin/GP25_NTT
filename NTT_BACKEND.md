@@ -13,7 +13,7 @@ every value is an integer in [0, Q), every step below is defined exactly
 (key generation too, up to the libm caveat of section 5: the dumped keys
 are normative), and the program can print a hash of the whole
 accumulator array after every layer and dump all inputs, keys and outputs
-(sections 6 and 7).
+(sections 6 and 7). Section 11 reports the acceptance results.
 
 What runs where:
 
@@ -72,11 +72,21 @@ Checking tools:
   replays the second bootstrap, whose input is `out_rlwe.bin`, and compares
   its checkpoint hashes. This is also the template for checking a GPU
   implementation.
-* `python3 scripts/ntt_ref.py <dump dir> [--quick]`: an independent Python
-  implementation of this document, written without the C sources. It
-  recomputes the constants, the NTT, the switches, `rot_b`/`rot_a`, `acc_tv`,
-  layer 0 (without an NTT), extraction, the chain hash and the LUT results,
-  decrypts every key and regenerates the keys from the seed word for word.
+* `python3 -B scripts/ntt_ref.py <dump dir> [--quick | --deep]
+  [--param auto|SET_2_3_2048|SET_6_7_8192|none] [--calls N]`: an independent
+  Python implementation of this document (standard library and numpy),
+  written without the C sources of the backend. It recomputes the manifest
+  constants, `rot_b`/`rot_a`, `tv_zq`, `acc_tv`, CMUX layers 0 and 1 of
+  `monomial_mul(0)` with its own exact NTT (layer 0 also with Kronecker
+  products, no NTT), `sub_a(0)`, the extraction and the switch to 2^64, and
+  with `--deep` every layer of `monomial_mul(0)`. It checks the checkpoint
+  sequence and the chain of all N calls (default 3) and the call-1 `acc_tv`
+  digest, decrypts every key, every accumulator of `acc_final.bin` (section
+  5, "Result") and, for rings of at least 1024, `out_rlwe.bin`, compares
+  the parameters with `main.c` and regenerates the keys from the seed word
+  for word. Each output line is tagged `[recompute]`, `[self-test]` or
+  `[consistency]`, and the run ends with a summary of what was and was not
+  recomputed.
 * `python3 scripts/ntt_noise_compare.py fft.log ntt.log`: puts the
   `NOISE=1` reports of the two builds (same `SEED`) side by side.
 
@@ -85,8 +95,9 @@ Comparing noise: the part that `BACKEND=NTT` replaces ends with the line
 where the two backends are compared; the `Sparse mul -- h: t` lines measure
 the accumulators inside it. `After repacking` and `After HW KS` add the
 original 2^64 key switches. For the parameter sets of `main.c` the
-HW-reducing key switch adds about 2^17 (SET_2_3_2048) or 2^7 (SET_6_7_8192)
-times more variance than the blind rotation, so the `After HW KS` line of
+HW-reducing key switch adds about 2^16.4 to 2^17.2 (SET_2_3_2048) or 2^6.4
+to 2^7.3 (SET_6_7_8192) times the variance of the blind rotation (FFT and
+NTT build, section 11), so the `After HW KS` line of
 both builds is the same number up to the sampling error of the estimate
 (about 0.05 bit of log2 sigma^2 with in_N = 2048 samples).
 
@@ -292,8 +303,9 @@ digests d_k of all checkpoints of that call in the order above (from
 `acc_tv` to `out_rlwe`, or to `lwe_t64`/`acc_final` for the entry points
 without them).
 
-`main` chains three bootstraps: the output of call k is the input of call
-k+1, so `out_rlwe.bin` (the output of call 0) is the input of call 1. From
+`main` chains three bootstraps (calls 0, 1, 2; the dump does not record
+the count): the output of call k is the input of call k+1, so
+`out_rlwe.bin` (the output of call 0) is the input of call 1. From
 a dump, the checkpoints of call 0 follow from `input_rlwe.bin` and those of
 call 1, from `acc_tv` to `lwe_t64`, from `out_rlwe.bin`
 (`./ntt_replay dir --call1` checks both). The `out_rlwe` digest of every
@@ -310,7 +322,8 @@ build on the same machine.
 switch gadget (`aut_ks_ell`, `aut_ks_Bg_bit`, `aut_ks_g<i>`),
 `automorphism_gen`, `ntt_psi`, `sigma` (C99 hex float), `seed` (the SEED
 value or `random`), `gaps` (h+1 values) and, for ternary keys, `signs`
-(h values). All files are raw little-endian `uint64` (int64 for `sk_in.bin`):
+(h values). All files are raw little-endian `uint64` (int64 for `sk_in.bin`);
+in the shapes, ell = `gadget_ell` and ell_ks = `aut_ks_ell`:
 
     sk_in.bin [in_N]   sk_out_zq.bin [N]   key_brk.bin [h+1][r_prec][2ell][2][N]
     key_sign.bin [h][2ell][2][N] (ternary)  key_aut.bin [ell_ks][2][N]
@@ -323,8 +336,15 @@ value or `random`), `gaps` (h+1 values) and, for ternary keys, `signs`
 `acc_t0_mono` after all its layers, `acc_t0_suba` after `sub_a(0)`.
 A GPU implementation can load the keys, `tv_zq`, `rot_b` and `rot_a`, run
 steps 3 to 5 of section 5 up to the switch to 2^64 and compare its call-0
-checkpoint hashes, from `acc_tv` to `lwe_t64`, with `hashes.txt`; the dumped
-arrays locate the first differing coefficient. `out_rlwe` needs the 2^64
+checkpoint hashes, from `acc_tv` to `lwe_t64`, with `hashes.txt`: the first
+differing line names the step (t and layer), and the dumped arrays locate
+the first differing coefficient in `acc_tv`, layer 0, the end of
+`monomial_mul(0)`, `sub_a(0)`, the final accumulators and the LWE arrays.
+Layer 0 does not exercise the automorphism key switch or the key rows of
+the a-digits, because the a part of `acc_tv` is zero; the first checkpoint
+that does is layer 1 of t = 0, which is hashed but not dumped
+(`ntt_replay` holds every intermediate array and is the place to write one
+out). `out_rlwe` needs the 2^64
 packing and HW-reducing keys, which are not dumped: `out_rlwe.bin` is the
 CPU end-to-end result (and the input of call 1), and the chain hash takes
 its digest from the file. `./ntt_replay dir` does exactly this with the C
@@ -365,8 +385,134 @@ in `aes_prgn_next_16` whenever the stack happened not to be 64-byte aligned
 ## 10. Notes
 
 * MOSFHET keeps one FFT processor per `N >> 10`, so ring sizes below 1024
-  share one. End-to-end runs with toy sizes (for example in_N = 256 and
-  N = 512) therefore give wrong packing/HW key switch results in both
-  builds; the blind rotation in Z_Q and its call-0 dump are not affected.
+  share one, made for the first size that asks. End-to-end runs with toy
+  sizes (for example in_N = 256 and N = 512) therefore compute wrong
+  products in the original 2^64 code of both builds: the encryption of the
+  input (its phases are essentially random, so it does not decrypt to its
+  messages) and the packing/HW key switches. The blind rotation in Z_Q and
+  its call-0 dump are not affected: they are a bit-exact function of the
+  dumped input, whatever that decrypts to.
 * Unsupported configurations (k != 1, Gaussian input keys, `include_zeros`)
   stop at key generation with a message.
+
+## 11. Results
+
+Machine: 4-core Intel Xeon at 2.3 GHz with AVX-512, gcc 13.3.0, glibc 2.39.
+Times are single-threaded and were measured while other jobs shared the VM;
+each FFT/NTT ratio comes from one process.
+
+| acceptance item | result |
+|-----------------|--------|
+| 1. NTT product vs schoolbook | `./ntt_test 1000`: 1000 uniformly random pairs at N = 2048 identical to the schoolbook product (128-bit integers, no code shared with the NTT), plus 6 structured pairs and products at N = 2, 8, 1024, 4096, 8192 |
+| 2. external product, ell = 1, 2, 3 | bit-exact against a schoolbook external product for (ell, Bg) = (1, 23), (2, 23), (2, 16), (3, 20), (3, 16); decrypted error variance within 1.5 % of the prediction, max error below 5 sigma (N = 2048, h = 512, sigma = 2^-50) |
+| 3. bootstraps, 3 runs per set | all Pass (table below) |
+| 4. noise, FFT vs NTT | output sigma of the replaced code 2^-16.71 (NTT) vs 2^-16.29 (FFT) and 2^-16.72 vs 2^-16.29; NTT lower at every line the backend computes, in every call; after the unchanged HW key switch both agree within the resolution of the estimate (tables below) |
+| 5. hashes and dumps | `SEED=1` dumps of both sets; `./ntt_replay --call1` and `scripts/ntt_ref.py` pass on both |
+| 6. timing | per (N)CMUX and per stage, tables below |
+
+### Bootstraps (item 3)
+
+Plain builds, random keys (no `SEED`), `./main` (three chained bootstraps
+per run; the time is `main`'s mean per bootstrap):
+
+| set                      | run | rejection sampling attempts | time per bootstrap | result |
+|--------------------------|-----|-----------------------------|--------------------|--------|
+| SET_2_3_2048             | 1   | 909                         | 154.4 s            | Pass   |
+|                          | 2   | 29                          | 155.5 s            | Pass   |
+|                          | 3   | 133                         | 156.2 s            | Pass   |
+| SET_6_7_8192 KEY=TERNARY | 1   | 2                           | 664.0 s            | Pass   |
+|                          | 2   | 4                           | 637.7 s            | Pass   |
+|                          | 3   | 2                           | 659.3 s            | Pass   |
+
+The `SEED=1` runs of items 4 and 5 passed as well. The FFT build on the
+same machine: 12.4 s (SET_2_3_2048) and 46.5 s (SET_6_7_8192 ternary) per
+bootstrap, Pass.
+
+### Noise (item 4)
+
+`MEASURE_NOISE`, `SEED=1`, same keys and inputs in both builds; log2 of the
+variance on the torus (mean of the 3 calls; sigma is its square root).
+
+| line                              | SET_2_3_2048 FFT | NTT     | NTT - FFT | SET_6_7_8192 t. FFT | NTT     | NTT - FFT |
+|-----------------------------------|------------------|---------|-----------|---------------------|---------|-----------|
+| `Sparse mul -- h: t` (all lines)  |                  |         | -0.78 .. -0.96 (mean -0.85) |  |  | -0.88 .. -1.22 (mean -0.94) |
+| `After bootstrapping (LWE noise)` | -32.585          | -33.420 | -0.835    | -32.574             | -33.442 | -0.868    |
+| `After repacking` (original code) | -32.583          | -33.407 | -0.824    | -32.556             | -33.406 | -0.850    |
+| `After HW KS` (original code)     | -16.213          | -16.209 | +0.003    | -26.158             | -26.165 | -0.007    |
+
+Output sigma of the replaced code (`After bootstrapping`): 2^-16.292 (FFT)
+and 2^-16.710 (NTT) for SET_2_3_2048, 2^-16.287 and 2^-16.721 for
+SET_6_7_8192. Per call the NTT value is lower in all 6 calls (by 0.82 to
+0.90 bit of variance). After the HW-reducing key switch, which adds 2^16.4
+to 2^17.2 (SET_2_3_2048) or 2^6.4 to 2^7.3 (SET_6_7_8192) times the
+variance of the blind rotation, the two builds agree within the resolution
+of the estimate (about 0.045 and 0.023 bit per call): per call +0.047,
++0.018, -0.056 and -0.023, -0.015, +0.017; the expected difference is
+-0.00001 and -0.008 bit.
+
+### Hashes (item 5)
+
+`SEED=1`, call 0 (full values in `hashes.txt` of each dump):
+
+| set               | acc_tv             | acc_final          | lwe_t64            | chain              |
+|-------------------|--------------------|--------------------|--------------------|--------------------|
+| SET_2_3_2048      | `ea519733ac1ed7de` | `01d50858a36192ba` | `97b6d439e30fc9d4` | `65905ea6f50fc3a0` |
+| SET_6_7_8192 tern.| `9fe8e70147e239a9` | `08483bb60bae9b31` | `ba99735de8ca1582` | `5f9526fa6a57342a` |
+
+The `SEED=1 NOISE=1 DUMP=dir` and `SEED=1 TIMING=1 HASH=1` builds of a set
+print identical hash lines for all three calls (975 lines for SET_2_3_2048,
+873 for SET_6_7_8192), and the dumps made with the code before the last
+review fixes have the same `hashes.txt`.
+
+Both `SEED=1` dumps pass the two references:
+
+| check                                         | SET_2_3_2048                   | SET_6_7_8192 ternary           |
+|-----------------------------------------------|--------------------------------|--------------------------------|
+| `./ntt_replay dir --call1`                    | REPLAY OK, 16 checks, 379 s    | REPLAY OK, 16 checks, 1506 s   |
+| keys: max abs noise (sigma Q = 2^12)          | 2^14.3, automorphism key 2^13.9 | 2^14.3, automorphism key 2^13.9 |
+| checkpoint hashes of calls 0 and 1            | 2 x 324 identical, chains too  | 2 x 290 identical, chains too  |
+| `python3 -B scripts/ntt_ref.py dir`           | 22 PASS, 1 SKIP (`--deep` only), 71 s | 22 PASS, 1 SKIP (`--deep` only), 250 s |
+| `python3 -B scripts/ntt_ref.py dir --deep`    | 23 PASS, 86 s                  | 23 PASS, 310 s                 |
+
+The key noise maxima of the two sets agree because both draw the noise of
+their first 561 key rows from the same `SEED=1` stream.
+
+### Timing (item 6)
+
+`SEED=1 TIMING=1 HASH=1` builds; their hash lines are those of the dumps.
+Per operation (microseconds; the micro-benchmarks are means of 200 calls,
+"inside the bootstrap" is the `RGSW_monomial_mul` stage divided by its
+number of (N)CMUX):
+
+| operation                                    | SET_2_3_2048 FFT | NTT   | ratio | SET_6_7_8192 t. FFT | NTT   | ratio |
+|----------------------------------------------|------------------|-------|-------|---------------------|-------|-------|
+| CMUX (mean of 200)                           | 18.0             | 336.9 | 18.7  | 15.3                | 238.8 | 15.7  |
+| NCMUX (automorphism + key switch)            | 36.3             | 520.2 | 14.3  | 27.2                | 444.6 | 16.3  |
+| external product                             | 13.7             | 347.6 | 25.4  | 12.4                | 238.7 | 19.3  |
+| NTT forward + inverse, one polynomial        |                  | 130.2 |       |                     | 93.3  |       |
+| (N)CMUX inside the bootstrap (stage / count) | 22.7             | 283.0 | 12.5  | 20.7                | 289.4 | 14.0  |
+
+Stages of one bootstrap (milliseconds; FFT: one bootstrap, NTT: mean of 3;
+the checkpoint hooks, hashing included, are outside the timers):
+
+| stage                                   | SET_2_3_2048 FFT | NTT      | ratio | SET_6_7_8192 t. FFT | NTT      | ratio |
+|-----------------------------------------|------------------|----------|-------|---------------------|----------|-------|
+| rot_b, rot_a, setup_tv_xb               | 20.4             | 7.9      | 0.39  | 81.5                | 33.9     | 0.42  |
+| RGSW_monomial_mul (CMUX and NCMUX)      | 13003.7          | 162267.6 | 12.48 | 44149.8             | 616416.7 | 13.96 |
+| sub_a                                   | 333.6            | 306.3    | 0.92  | 3810.1              | 58565.9  | 15.37 |
+| sample extraction                       | 6.7              | 8.5      | 1.27  | 25.3                | 35.6     | 1.41  |
+| LWE switch Q -> 2^64                    | -                | 17.6     |       | -                   | 77.8     |       |
+| packing key switch (original)           | 70.6             | 60.7     | 0.86  | 335.2               | 331.6    | 0.99  |
+| HW-reducing key switch (original)       | 0.2              | 0.2      |       | 0.7                 | 0.8      |       |
+| total                                   | 13435.2          | 162668.7 | 12.11 | 48402.7             | 675462.4 | 13.96 |
+
+SET_2_3_2048: 40 x 7 layers of 2048 (N)CMUX, 39 binary sub_a (rotations
+only). SET_6_7_8192: 26 x 10 layers of 8192 (N)CMUX, 25 ternary sub_a (one
+external product per accumulator). The NTT reference is 12.5 to 14 times
+slower per (N)CMUX inside the bootstrap: it uses scalar 128-bit modular
+arithmetic and no vectorization, on purpose. The micro-benchmarks depend on
+the load of the machine: the SET_2_3_2048 run above started while other
+jobs kept the other cores busy; an earlier run of the same timed code with
+less load gave CMUX 14.6 / 240.2, NCMUX 25.8 / 443.4, external product
+12.3 / 237.9 and NTT forward + inverse 91.9 us. The per-(N)CMUX time inside
+the bootstrap is steadier (282.5 and 283.0 us for the NTT in the two runs).
